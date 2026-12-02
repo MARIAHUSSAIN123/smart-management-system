@@ -1,4 +1,10 @@
 import os
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
+os.environ["TF_NUM_INTRAOP_THREADS"] = "1"
+os.environ["TF_NUM_INTEROP_THREADS"] = "1"
+
+import gc
 import re
 from datetime import datetime
 
@@ -6,13 +12,11 @@ import numpy as np
 import pandas as pd
 import joblib
 import streamlit as st
-import tensorflow as tf
 from PIL import Image
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from report import build_report
 from twin import simulate
-
 st.set_page_config(page_title="SmartFactory Assistant", page_icon="🏭", layout="wide")
 
 CSS = """
@@ -271,20 +275,31 @@ st.markdown(CSS, unsafe_allow_html=True)
 
 @st.cache_resource
 def load_all():
-    rf = joblib.load("models/best_model.joblib")
-    cnn = tf.keras.models.load_model("models/defect_model.keras")
+    rf = joblib.load("models/best_model.joblib", mmap_mode="r")
     scaler = joblib.load("models/scaler.pkl")
     feat_cols = joblib.load("models/feature_columns.pkl")
-    template = pd.read_csv("data/processed/test.csv").drop(columns=["Machine failure"]).iloc[[0]]
+    template = pd.read_csv("data/processed/test.csv", nrows=1).drop(columns=["Machine failure"])
 
     notes_df = pd.read_csv("data/raw/maintenance_notes.csv")
     vec = TfidfVectorizer(ngram_range=(1, 2))
     nlp = LogisticRegression(max_iter=1000, class_weight="balanced")
     nlp.fit(vec.fit_transform(notes_df["note"]), notes_df["urgency"])
 
-    return rf, vec, nlp, cnn, scaler, feat_cols, template
+    return rf, vec, nlp, scaler, feat_cols, template
 
-rf, vec, nlp, cnn, scaler, feat_cols, template = load_all()
+
+@st.cache_resource
+def load_cnn():
+    import tensorflow as tf  # sirf tab load hoga jab photo analyze ho
+    try:
+        tf.config.threading.set_intra_op_parallelism_threads(1)
+        tf.config.threading.set_inter_op_parallelism_threads(1)
+    except RuntimeError:
+        pass
+    return tf.keras.models.load_model("models/defect_model.keras", compile=False)
+
+
+rf, vec, nlp, scaler, feat_cols, template = load_all()
 ISSUES = ["overheating", "vibration", "oil leak", "grinding", "tool", "coolant", "garam", "awaaz"]
 
 def build_row(air, proc, speed, torque, wear):
@@ -312,10 +327,14 @@ def image_looks_like_casting(img):
     return ok_brightness and ok_color
 
 def predict_image(img):
+    img.thumbnail((1024, 1024))  # bari image se memory na bhare
     if not image_looks_like_casting(img):
         return "Rejected", 0.0
     arr = np.array(img.convert("RGB").resize((224, 224)), dtype="float32")[None]
-    p_ok = float(cnn.predict(arr, verbose=0)[0][0])
+    cnn = load_cnn()
+    p_ok = float(cnn(arr, training=False).numpy()[0][0])  # predict() nahi, XLA compile se bachne ke liye
+    del arr
+    gc.collect()
     conf = max(p_ok, 1 - p_ok)
     if conf < 0.85:
         return "Uncertain", conf
